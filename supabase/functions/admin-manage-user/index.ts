@@ -8,6 +8,8 @@ const ALLOWED_ORIGIN_REGEXES = [
   /^https:\/\/oviform(-[a-z0-9-]+)?(\.vercel\.app|\.com)$/,
   /^https:\/\/oviform-git-[a-z0-9-]+\.vercel\.app$/,
   /^https:\/\/oviform-[a-z0-9-]+-mcootauc-gmailcoms-projects\.vercel\.app$/,
+  /^https:\/\/v0-next-js-client-app-delta\.vercel\.app$/,
+  /^https:\/\/(www\.)?oviform\.app$/,
 ]
 
 function isOriginAllowed(origin: string, extra: string[]): boolean {

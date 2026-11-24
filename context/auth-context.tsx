@@ -19,6 +19,10 @@ type AuthContextType = {
     profile: Profile | null;
     isLoading: boolean;
     signInWithGoogle: () => Promise<void>;
+    signInWithPassword: (
+        email: string,
+        password: string
+    ) => Promise<{ error: string | null }>;
     signOut: () => Promise<void>;
     isAuthorized: boolean;
 };
@@ -42,9 +46,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
      * WHAT they are allowed to do in our specific application.
      */
     const loadProfile = useCallback(async (nextSession: Session | null) => {
-        const email = nextSession?.user.email;
+        const userId = nextSession?.user.id;
 
-        if (!email) {
+        if (!userId) {
             setProfile(null);
             return;
         }
@@ -55,12 +59,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const { data, error } = await supabase
             .from('profiles')
             .select('id, hospital_id, email, role, is_active, created_at')
-            .eq('email', email)
+            .eq('id', userId)
             .eq('is_active', true)
             .maybeSingle();
 
         if (error) {
-            console.error('Error loading profile:', error);
+            console.error('Error loading profile:', error.message);
             setProfile(null);
             return;
         }
@@ -141,6 +145,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
     };
 
+    const signInWithPassword = async (email: string, password: string) => {
+        const { error } = await supabase.auth.signInWithPassword({
+            email,
+            password,
+        });
+        if (error) {
+            // Log only the status code: never the password or the raw error.
+            console.error('Email/password sign-in failed:', error.status ?? 'unknown');
+            // One generic message so the UI can't reveal whether the email exists.
+            return { error: 'Invalid email or password.' };
+        }
+        return { error: null };
+    };
+
     const signOut = async () => {
         try {
             const { error } = await supabase.auth.signOut();
@@ -157,6 +175,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         isLoading,
         signInWithGoogle,
+        signInWithPassword,
         signOut,
         isAuthorized,
     };

@@ -1,22 +1,51 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useAuth } from '@/context/auth-context';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useRouter } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 
 export default function LoginPage() {
-    const { user, signInWithGoogle, isLoading, isAuthorized } = useAuth();
+    const {
+        user,
+        signInWithGoogle,
+        signInWithPassword,
+        isLoading,
+        isAuthorized,
+    } = useAuth();
     const router = useRouter();
+    const [email, setEmail] = useState('');
+    const [password, setPassword] = useState('');
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    const [formError, setFormError] = useState<string | null>(null);
 
     useEffect(() => {
         if (user && isAuthorized) {
             router.push('/dashboard');
+        } else if (user && !isLoading && !isAuthorized) {
+            router.push('/unauthorized');
         }
-    }, [user, isAuthorized, router]);
+    }, [user, isAuthorized, isLoading, router]);
+
+    const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+        e.preventDefault();
+        setFormError(null);
+        setIsSubmitting(true);
+        try {
+            const { error } = await signInWithPassword(email.trim(), password);
+            if (error) {
+                setFormError(error);
+                setPassword('');
+            }
+            // On success the redirect effect above takes over.
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
 
     return (
         <div className="min-h-screen w-full bg-[#FEFEFE] flex flex-col">
@@ -40,7 +69,58 @@ export default function LoginPage() {
                                 can access this dashboard
                             </p>
                         </div>
+                        <form
+                            onSubmit={handleSubmit}
+                            className="flex flex-col gap-3"
+                        >
+                            <Input
+                                type="email"
+                                autoComplete="email"
+                                aria-label="Email"
+                                placeholder="Email"
+                                required
+                                value={email}
+                                onChange={(e) => setEmail(e.target.value)}
+                                disabled={isSubmitting}
+                                className="border-[#56A0AE] focus-visible:ring-[#56A0AE]"
+                            />
+                            <Input
+                                type="password"
+                                autoComplete="current-password"
+                                aria-label="Password"
+                                placeholder="Password"
+                                required
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                disabled={isSubmitting}
+                                className="border-[#56A0AE] focus-visible:ring-[#56A0AE]"
+                            />
+                            {formError && (
+                                <p
+                                    role="alert"
+                                    className="text-sm text-red-600"
+                                >
+                                    {formError}
+                                </p>
+                            )}
+                            <Button
+                                type="submit"
+                                className="flex w-full items-center gap-2 bg-[#03045E] text-[#FEFEFE] hover:bg-[#03045E]/90"
+                                disabled={isSubmitting || isLoading}
+                            >
+                                {isSubmitting && (
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                )}
+                                Sign in
+                            </Button>
+                        </form>
+                        <div className="flex items-center gap-3 text-sm text-[#737373]">
+                            <div className="h-px flex-1 bg-[#737373]/30" />
+                            <span>or</span>
+                            <div className="h-px flex-1 bg-[#737373]/30" />
+                        </div>
                         <Button
+                            type="button"
                             variant="outline"
                             className="flex w-full items-center gap-2 border-[#56A0AE] hover:bg-[#03045E] hover:text-[#FEFEFE]"
                             onClick={signInWithGoogle}
