@@ -7,55 +7,60 @@ import {
     useCallback,
     useContext,
     useEffect,
+    useRef,
     useState,
 } from 'react';
 import { supabase, type Profile } from '@/utils/supabase/client';
-import type { Session, User } from '@supabase/supabase-js';
+import type { AuthChangeEvent, Session, User } from '@supabase/supabase-js';
 import { useRouter } from 'next/navigation';
+
+/**
+ * Explicit auth lifecycle. Redirect decisions must only be made on the final
+ * states (signed_out, authorized, unauthorized). 'loading' and
+ * 'checking_profile' are transitional; 'error' means we could not verify
+ * access (network/DB failure) and is NOT the same as being unauthorized.
+ */
+export type AuthStatus =
+    | 'loading'
+    | 'signed_out'
+    | 'checking_profile'
+    | 'authorized'
+    | 'unauthorized'
+    | 'error';
 
 type AuthContextType = {
     user: User | null;
     session: Session | null;
     profile: Profile | null;
+    authStatus: AuthStatus;
     isLoading: boolean;
+    isAuthorized: boolean;
     signInWithGoogle: () => Promise<void>;
     signInWithPassword: (
         email: string,
         password: string
     ) => Promise<{ error: string | null }>;
     signOut: () => Promise<void>;
-    isAuthorized: boolean;
+    refreshProfile: () => Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
-    const [user, setUser] = useState<User | null>(null);
-    const [session, setSession] = useState<Session | null>(null);
-    const [profile, setProfile] = useState<Profile | null>(null);
-    const [isLoading, setIsLoading] = useState(true);
-    const router = useRouter();
+const PROFILE_RETRY_DELAYS_MS = [400, 1200];
 
-    // Authorization is driven by the profiles table.
-    // If a signed-in user has an active profile row, they can use the app.
-    const isAuthorized = profile !== null;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-    /**
-     * loadProfile fetches the user's role and authorization status from the database.
-     * While 'Session' tells us IF the user is logged in via Google, 'Profile' tells us 
-     * WHAT they are allowed to do in our specific application.
-     */
-    const loadProfile = useCallback(async (nextSession: Session | null) => {
-        const userId = nextSession?.user.id;
+type ProfileResult =
+    | { kind: 'found'; profile: Profile }
+    | { kind: 'missing' }
+    | { kind: 'error' };
 
-        if (!userId) {
-            setProfile(null);
-            return;
-        }
-
-        // The profiles table is the source of truth for app access.
-        // A missing or inactive row means the user can sign in but should not
-        // be allowed into the dashboard.
+/**
+ * Fetch the active profile for a user. Distinguishes "no row" (truly not
+ * authorized) from a query failure (unknown — retry, never treat as denial).
+ */
+async function fetchActiveProfile(userId: string): Promise<ProfileResult> {
+    for (let attempt = 0; ; attempt++) {
         const { data, error } = await supabase
             .from('profiles')
             .select('id, hospital_id, email, role, is_active, created_at')
@@ -63,75 +68,114 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             .eq('is_active', true)
             .maybeSingle();
 
-        if (error) {
-            console.error('Error loading profile:', error.message);
-            setProfile(null);
-            return;
+        if (!error) {
+            return data
+                ? { kind: 'found', profile: data as Profile }
+                : { kind: 'missing' };
         }
 
-        setProfile(data as Profile | null);
+        console.error('Error loading profile:', error.message);
+        if (attempt >= PROFILE_RETRY_DELAYS_MS.length) {
+            return { kind: 'error' };
+        }
+        await sleep(PROFILE_RETRY_DELAYS_MS[attempt]);
+    }
+}
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+    const [user, setUser] = useState<User | null>(null);
+    const [session, setSession] = useState<Session | null>(null);
+    const [profile, setProfile] = useState<Profile | null>(null);
+    const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
+    const router = useRouter();
+
+    // Monotonic counter so a slow, stale profile request can never overwrite
+    // the result of a newer one.
+    const requestIdRef = useRef(0);
+    // The user id whose profile is currently loaded (or being loaded).
+    const profileUserIdRef = useRef<string | null>(null);
+
+    const loadProfileFor = useCallback(async (userId: string) => {
+        const requestId = ++requestIdRef.current;
+        profileUserIdRef.current = userId;
+        setAuthStatus('checking_profile');
+
+        const result = await fetchActiveProfile(userId);
+        if (requestId !== requestIdRef.current) return; // superseded
+
+        if (result.kind === 'found') {
+            setProfile(result.profile);
+            setAuthStatus('authorized');
+        } else if (result.kind === 'missing') {
+            setProfile(null);
+            setAuthStatus('unauthorized');
+        } else {
+            setProfile(null);
+            setAuthStatus('error');
+        }
     }, []);
 
-    /**
-     * syncAuthState acts as the central coordinator for updating the React state.
-     * It ensures that whenever the Supabase session changes, we immediately:
-     * 1. Update the local session/user state.
-     * 2. Re-fetch the profile to ensure their authorization matches their new session.
-     * 3. Turn off the loading spinner once everything is ready.
-     */
-    const syncAuthState = useCallback(
-        async (nextSession: Session | null) => {
-            setSession(nextSession);
-            setUser(nextSession?.user ?? null);
-            await loadProfile(nextSession);
-            setIsLoading(false);
-        },
-        [loadProfile]
-    );
+    const clearAuth = useCallback(() => {
+        requestIdRef.current++; // cancel any in-flight profile load
+        profileUserIdRef.current = null;
+        setSession(null);
+        setUser(null);
+        setProfile(null);
+        setAuthStatus('signed_out');
+    }, []);
 
-    /**
-     * useEffect is the initialization engine. It runs exactly once when the 
-     * app first loads in the user's browser.
-     */
-    useEffect(() => {
-        // 1. Initial Load: Check if the user already has an active session
-        // stored in their browser from a previous visit.
-        const setData = async () => {
-            const {
-                data: { session },
-                error,
-            } = await supabase.auth.getSession();
-            if (error) {
-                console.error(error);
-                setProfile(null);
-                setIsLoading(false);
+    const handleAuthEvent = useCallback(
+        (event: AuthChangeEvent, nextSession: Session | null) => {
+            if (!nextSession) {
+                clearAuth();
                 return;
             }
 
-            await syncAuthState(session);
-        };
+            setSession(nextSession);
+            setUser(nextSession.user);
 
-        // 2. Real-time Listener: Subscribe to any future changes in auth state.
-        // For example, if the user opens a second tab and logs out there, 
-        // this listener catches that event and updates this tab too.
+            const isNewUser =
+                nextSession.user.id !== profileUserIdRef.current;
+
+            // Token refreshes keep the same user — never re-check (and never
+            // risk a transient failure kicking a valid user out mid-session).
+            if (isNewUser || event === 'USER_UPDATED') {
+                // Set 'checking_profile' synchronously, in the same batch as
+                // setUser, so no render ever sees user && !loading && !profile.
+                setAuthStatus('checking_profile');
+                void loadProfileFor(nextSession.user.id);
+            }
+        },
+        [clearAuth, loadProfileFor]
+    );
+
+    useEffect(() => {
+        // INITIAL_SESSION fires on subscribe with the stored session (or null),
+        // so this listener is the single source of truth.
         const {
             data: { subscription },
-        } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-            void syncAuthState(nextSession);
+        } = supabase.auth.onAuthStateChange((event, nextSession) => {
+            // Defer: calling Supabase APIs inside this callback can deadlock
+            // on the auth lock.
+            setTimeout(() => handleAuthEvent(event, nextSession), 0);
         });
 
-        void setData();
-
-        // 3. Cleanup: When this component is destroyed, cancel the real-time 
-        // listener to prevent memory leaks.
         return () => {
             subscription.unsubscribe();
         };
-    }, [syncAuthState]);
+    }, [handleAuthEvent]);
+
+    const refreshProfile = useCallback(async () => {
+        const userId = profileUserIdRef.current;
+        if (!userId) return;
+        await loadProfileFor(userId);
+    }, [loadProfileFor]);
 
     const signInWithGoogle = async () => {
         try {
-            const redirectUrl = `${window.location.origin}/auth/callback`;
+            const siteUrl =
+                process.env.NEXT_PUBLIC_SITE_URL || window.location.origin;
+            const redirectUrl = `${siteUrl.replace(/\/$/, '')}/auth/callback`;
 
             const { error } = await supabase.auth.signInWithOAuth({
                 provider: 'google',
@@ -152,7 +196,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
         if (error) {
             // Log only the status code: never the password or the raw error.
-            console.error('Email/password sign-in failed:', error.status ?? 'unknown');
+            console.error(
+                'Email/password sign-in failed:',
+                error.status ?? 'unknown'
+            );
             // One generic message so the UI can't reveal whether the email exists.
             return { error: 'Invalid email or password.' };
         }
@@ -163,21 +210,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
             const { error } = await supabase.auth.signOut();
             if (error) throw error;
-            router.push('/login');
         } catch (error) {
             console.error('Error signing out:', error);
+        } finally {
+            clearAuth();
+            router.replace('/login');
+            router.refresh();
         }
     };
 
-    const value = {
+    const value: AuthContextType = {
         user,
         session,
         profile,
-        isLoading,
+        authStatus,
+        isLoading: authStatus === 'loading' || authStatus === 'checking_profile',
+        isAuthorized: authStatus === 'authorized',
         signInWithGoogle,
         signInWithPassword,
         signOut,
-        isAuthorized,
+        refreshProfile,
     };
 
     return (

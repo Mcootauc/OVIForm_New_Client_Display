@@ -63,19 +63,52 @@ export async function proxy(request: NextRequest) {
     const {
         data: { user },
     } = await supabase.auth.getUser();
-    const response = getResponse();
 
     // Redirects user to /login when the user isn't valid AND the route isn't public
     if (!user && !isPublicRoute(pathname)) {
-        return redirectWithCookies(request, response, '/login');
+        return redirectWithCookies(request, getResponse(), '/login');
     }
 
-    // User is validated and path is /login so take user to the dashboard
-    if (user && pathname === '/login') {
-        return redirectWithCookies(request, response, '/dashboard');
+    const needsAuthzCheck =
+        user &&
+        (!isPublicRoute(pathname) ||
+            pathname === '/login' ||
+            pathname === '/unauthorized');
+
+    if (user && needsAuthzCheck) {
+        // Server-side authorization: an active profile row is required.
+        // RLS restricts this query to the caller's own row.
+        const { data: profile, error } = await supabase
+            .from('profiles')
+            .select('id')
+            .eq('id', user.id)
+            .eq('is_active', true)
+            .maybeSingle();
+        const response = getResponse();
+
+        // On a transient DB error, don't make a decision here: fall through
+        // and let the client guard show its retry state. Data stays protected
+        // by RLS regardless.
+        if (error) {
+            console.error('proxy: profile lookup failed:', error.code);
+            return response;
+        }
+
+        const isAuthorized = profile !== null;
+
+        if (!isAuthorized && !isPublicRoute(pathname)) {
+            return redirectWithCookies(request, response, '/unauthorized');
+        }
+        if (isAuthorized && (pathname === '/login' || pathname === '/unauthorized')) {
+            return redirectWithCookies(request, response, '/dashboard');
+        }
+        if (!isAuthorized && pathname === '/login') {
+            return redirectWithCookies(request, response, '/unauthorized');
+        }
+        return response;
     }
 
-    return response;
+    return getResponse();
 }
 
 /**

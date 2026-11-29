@@ -10,41 +10,52 @@ import { useRouter } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 
 export default function LoginPage() {
-    const {
-        user,
-        signInWithGoogle,
-        signInWithPassword,
-        isLoading,
-        isAuthorized,
-    } = useAuth();
+    const { authStatus, signInWithGoogle, signInWithPassword, isLoading } =
+        useAuth();
     const router = useRouter();
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [formError, setFormError] = useState<string | null>(null);
 
+    // Show a generic message if the OAuth callback bounced back with an error.
     useEffect(() => {
-        if (user && isAuthorized) {
-            router.push('/dashboard');
-        } else if (user && !isLoading && !isAuthorized) {
-            router.push('/unauthorized');
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('error')) {
+            setFormError('Sign-in failed. Please try again.');
         }
-    }, [user, isAuthorized, isLoading, router]);
+    }, []);
+
+    // Only redirect on final auth states — never while the profile lookup is
+    // still in flight (that was the source of false /unauthorized redirects).
+    useEffect(() => {
+        if (authStatus === 'authorized') {
+            router.replace('/dashboard');
+        } else if (authStatus === 'unauthorized') {
+            router.replace('/unauthorized');
+        } else if (authStatus === 'error') {
+            setIsSubmitting(false);
+            setFormError(
+                "Signed in, but we couldn't verify your access. Please try again."
+            );
+        }
+    }, [authStatus, router]);
 
     const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
         e.preventDefault();
         setFormError(null);
         setIsSubmitting(true);
-        try {
-            const { error } = await signInWithPassword(email.trim(), password);
-            if (error) {
-                setFormError(error);
-                setPassword('');
-            }
-            // On success the redirect effect above takes over.
-        } finally {
+        const { error } = await signInWithPassword(
+            email.trim(),
+            password
+        ).catch(() => ({ error: 'Sign-in failed. Please try again.' }));
+        if (error) {
+            setFormError(error);
+            setPassword('');
             setIsSubmitting(false);
         }
+        // On success keep the spinner: the redirect effect takes over once
+        // the profile check settles.
     };
 
     return (
